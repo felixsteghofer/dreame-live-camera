@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import hashlib
 import json
 import time
@@ -14,6 +15,9 @@ from .media import device_address
 from .rtmp import Receiver as RelayReceiver
 
 FIRST_FRAME_TIMEOUT = 20
+IDLE_GRACE = 60  # seconds a started camera waits for its first viewer
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class LiveCamera:
@@ -119,8 +123,11 @@ class LiveCamera:
                     if self.image is None:
                         raise RuntimeError("No video frames received")
                     # If the user turns it on but never opens a viewer, end it.
-                    self.grace = asyncio.get_running_loop().call_later(30, lambda:self.background(self.stop_if_unwatched(), "idle"))
+                    self.grace = asyncio.get_running_loop().call_later(IDLE_GRACE, lambda:self.background(self.stop_if_unwatched(), "idle"))
             except BaseException as error:
+                # Only our own messages and exception types; never SDK texts, URLs or tokens.
+                _LOGGER.debug("Camera start failed at stage %r: %s%s", self.stage, type(error).__name__,
+                              f" ({error})" if isinstance(error, RuntimeError) else "")
                 await self._stop("Camera connection failed")
                 if isinstance(error, asyncio.CancelledError):
                     raise
@@ -164,8 +171,10 @@ class LiveCamera:
                 await self._play(receiver, input_format)
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except Exception as error:
                 # Never expose SDK exceptions, signed URLs or media in logs/state.
+                _LOGGER.debug("Video transport %s failed: %s%s", transport, type(error).__name__,
+                              f" ({error})" if isinstance(error, RuntimeError) else "")
                 if transport == "direct_lan":
                     self.fallback_reason = "LAN video unavailable"
             finally:

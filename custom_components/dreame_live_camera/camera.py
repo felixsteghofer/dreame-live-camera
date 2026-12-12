@@ -5,6 +5,8 @@ from aiohttp import web
 from homeassistant.components.camera import Camera, CameraEntityFeature
 from homeassistant.exceptions import HomeAssistantError
 
+VIEW_WAIT = 90  # seconds a live view waits for Start
+
 
 async def async_setup_entry(hass, entry, async_add_entities):
     async_add_entities([DreameLiveCamera(entry)])
@@ -63,8 +65,15 @@ class DreameLiveCamera(Camera):
 
     async def handle_async_still_stream(self, request, interval):
         manager = self.manager
-        if not manager.active:
-            raise web.HTTPServiceUnavailable(text="Turn on the live camera first")
+        if not manager.active or manager.image is None:
+            # A live view opened before Start waits for the first frame instead of failing at once: the frontend
+            # does not retry a stream that answered 503. It never starts the camera itself.
+            try:
+                async with manager.condition:
+                    await asyncio.wait_for(manager.condition.wait_for(
+                        lambda:manager.active and manager.image is not None), VIEW_WAIT)
+            except TimeoutError:
+                raise web.HTTPServiceUnavailable(text="Turn on the live camera first") from None
         key = manager.viewer_open()
         response = web.StreamResponse(headers={"Content-Type":"multipart/x-mixed-replace; boundary=frame", "Cache-Control":"no-store"})
         try:
