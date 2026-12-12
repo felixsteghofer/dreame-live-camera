@@ -1,3 +1,12 @@
+# Unreleased
+
+- A live view opened before the camera is started now waits up to 90 s for the
+  first frame instead of answering 503 at once. The frontend does not retry an
+  MJPEG stream that failed, so the view stayed broken. It never starts the camera.
+- A started camera waits 60 s (was 30 s) for its first viewer before it stops.
+- Debug logs name the stage where a start failed and the transport that failed,
+  with the exception type only (no SDK texts, URLs or tokens).
+
 # 0.3.1
 
 - Complete LAN startup with the native SDK's separate start-play request after
