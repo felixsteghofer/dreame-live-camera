@@ -16,6 +16,22 @@ from .rtmp import Receiver as RelayReceiver
 FIRST_FRAME_TIMEOUT = 20
 
 
+class CameraError(RuntimeError):
+    """A safe message of our own that may be shown to the user."""
+
+
+def pin_reply(result):
+    """Inner code of a PIN check (1 wrong, 2 accepted, 3 locked), or None if unknown."""
+    out = result.get("out") if isinstance(result, dict) else None
+    items = [item for item in out if isinstance(item, dict)] if isinstance(out, list) else []
+    item = next((item for item in items if item.get("piid") == 1102), None)
+    try:
+        value = item["value"]
+        return int((json.loads(value) if isinstance(value, str) else value)["code"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 class LiveCamera:
     def __init__(self, hass, cloud, pin, duration):
         self.hass, self.cloud, self.pin, self.duration = hass, cloud, pin, duration
@@ -40,6 +56,7 @@ class LiveCamera:
         self._media_cleanup_failed = False
         self.last_relay_bytes = 0
         self.fallback_reason = None
+        self.pin_blocked = None
 
     def notify(self):
         for listener in tuple(self.listeners):
@@ -62,6 +79,22 @@ class LiveCamera:
         params = {"did":str(self.cloud.device_id), "siid":10001, "aiid":aiid, "in":[{"piid":piid, "value":json.dumps({**value, "session":self.session}, separators=(",", ":"))}]}
         return await self.call(self.cloud.send, "action", params, 0, 10)
 
+    async def verify_pin(self):
+        """Never repeat a refused PIN: five failed checks lock the camera."""
+        if self.pin_blocked:
+            raise CameraError(self.pin_blocked)
+        result = await self.action(4, 1102, {"oldcode":hashlib.sha256(self.pin.encode()).hexdigest(), "lazymode":0})
+        if not isinstance(result, dict):
+            raise CameraError("No answer to the camera PIN check")
+        reply = pin_reply(result)
+        if reply in (1, 3):
+            # Reloading the entry clears this; changing the options does that too.
+            self.pin_blocked = ("Camera is locked; unlock it in the manufacturer app, then reload this integration" if reply == 3
+                                else "Camera PIN rejected; correct it in the integration options")
+            raise CameraError(self.pin_blocked)
+        if result.get("code") != 0:
+            raise CameraError("Camera PIN check failed")
+
     def background(self, coro, name):
         return self.hass.async_create_background_task(coro, f"dreame_live_camera {name}")
 
@@ -80,7 +113,7 @@ class LiveCamera:
                 async with asyncio.timeout(min(75, self.duration)):
                     current = await self.state()
                     if current.get("status") == 1:
-                        raise RuntimeError("Close the camera in the manufacturer app first")
+                        raise CameraError("Close the camera in the manufacturer app first")
                     info = await self.call(self.cloud.get_device_info)
                     try:
                         host = device_address(info)
@@ -102,10 +135,8 @@ class LiveCamera:
                     result = await self.action(1, 1, params)
                     if not result or result.get("code") != 0:
                         if not self.pin:
-                            raise RuntimeError("Configure the camera PIN in integration options")
-                        verified = await self.action(4, 1102, {"oldcode":hashlib.sha256(self.pin.encode()).hexdigest(), "lazymode":0})
-                        if not verified or verified.get("code") != 0:
-                            raise RuntimeError("Camera PIN rejected")
+                            raise CameraError("Configure the camera PIN in integration options")
+                        await self.verify_pin()
                         result = await self.action(1, 1, params)
                     if not result or result.get("code") != 0:
                         raise RuntimeError("Camera startup rejected")
@@ -123,6 +154,8 @@ class LiveCamera:
             except BaseException as error:
                 await self._stop("Camera connection failed")
                 if isinstance(error, asyncio.CancelledError):
+                    raise
+                if isinstance(error, CameraError):
                     raise
                 safe = "Camera connection failed; LAN and relay video could not be started"
                 raise RuntimeError(safe) from None
@@ -307,7 +340,13 @@ class LiveCamera:
         if self.session:
             try:
                 state = await self.state()
-                if state.get("session") == self.session and state.get("status") == 1:
+            except Exception:
+                state = {}
+            try:
+                # Skip only a session that demonstrably belongs to someone else. An
+                # unreadable or late status must not leave the camera streaming.
+                foreign = state.get("status") == 1 and state.get("session") not in (None, "", self.session)
+                if not foreign:
                     result = await self.action(1, 1, {"operType":"monitor", "operation":"end"})
                     if not result or result.get("code") != 0:
                         raise RuntimeError("Stop rejected")

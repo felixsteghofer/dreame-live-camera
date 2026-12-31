@@ -1,6 +1,7 @@
 """Lifecycle tests run against HA's own Python environment before loading."""
 import asyncio
 import inspect
+import json
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -78,6 +79,40 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         await manager.async_stop()
         manager.action.assert_not_awaited()
         self.assertTrue(manager.cleanup_ok)
+
+    async def test_stop_is_sent_when_status_is_unreadable_or_late(self):
+        for state in ({"side_effect":RuntimeError("Camera status unavailable")},
+                      {"return_value":{}}, {"return_value":{"session":"previous", "status":0}}):
+            manager = self.manager()
+            manager.state = AsyncMock(**state)
+            manager.session = "ours"
+            await manager.async_stop()
+            manager.action.assert_awaited_once_with(1, 1, {"operType":"monitor", "operation":"end"})
+            self.assertTrue(manager.cleanup_ok)
+
+    @staticmethod
+    def pin_answer(code):
+        return {"code":0, "out":[{"piid":1102, "value":json.dumps({"code":code})}]}
+
+    async def test_refused_pin_is_sent_only_once(self):
+        for answer in (self.pin_answer(1), self.pin_answer(3)):
+            manager = self.manager()
+            manager.action.return_value = answer
+            for _ in range(3):
+                with self.assertRaisesRegex(RuntimeError, "PIN rejected|locked"):
+                    await manager.verify_pin()
+            self.assertEqual(manager.action.await_count, 1)
+
+    async def test_accepted_unknown_or_missing_pin_answer_does_not_block(self):
+        manager = self.manager()
+        for answer in (self.pin_answer(2), {"code":0}, {"code":0, "out":[{"piid":1102, "value":"?"}]}):
+            manager.action.return_value = answer
+            await manager.verify_pin()
+        for answer, message in ((None, "No answer"), ({"code":-1}, "check failed")):
+            manager.action.return_value = answer
+            with self.assertRaisesRegex(RuntimeError, message):
+                await manager.verify_pin()
+        self.assertIsNone(manager.pin_blocked)
 
     async def test_failed_cleanup_is_reported(self):
         manager = self.manager()
